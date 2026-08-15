@@ -1,0 +1,229 @@
+buildscript {
+    repositories {
+        maven { url = 'https://maven.minecraftforge.net/' }
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'net.minecraftforge.gradle:ForgeGradle:6.0.25'
+        classpath 'com.guardsquare:proguard-gradle:7.5.0'
+    }
+}
+
+plugins {
+    id 'eclipse'
+    id 'idea'
+    id 'maven-publish'
+}
+
+apply plugin: 'net.minecraftforge.gradle'
+
+version = '1.0.0'
+group = 'net.mtr.optimized'
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+minecraft {
+    mappings channel: 'official', version: '1.20.1'
+    
+    copyIdeResources = true
+    
+    runs {
+        configureEach {
+            workingDirectory project.file('run')
+            property 'forge.logging.markers', 'REGISTRIES'
+            property 'forge.logging.console.level', 'debug'
+            mods {
+                mtr_optimized {
+                    source sourceSets.main
+                }
+            }
+        }
+        
+        client {
+            property 'forge.enabledGameTestNamespaces', 'mtr_optimized'
+        }
+        
+        server {
+            property 'forge.enabledGameTestNamespaces', 'mtr_optimized'
+            args '--nogui'
+        }
+    }
+}
+
+sourceSets.main.resources { srcDir 'src/generated/resources' }
+
+repositories {
+    maven { url = 'https://maven.minecraftforge.net' }
+    maven { url = 'https://maven.shedaniel.me/' }
+    maven { url = 'https://maven.terraformersmc.com/' }
+    // 注意：此处不注册 flatDir 仓库
+    // 原因：ForgeGradle 内部 Utils.addMappedFilter 会对"所有已注册仓库"执行
+    // repository.content { excludeVersionByRegex(...) }，若该 flatDir 之前曾被任
+    // 何解析流程引用过，会触发：
+    //   IllegalStateException: Cannot mutate content repository descriptor
+    //     'flatDir(...)' after repository has been used
+    // 我们改用下面 dependencies 块的 files()/fileTree() 直接引用本地 jar，
+    // 完全不经过仓库解析机制，从根因规避。
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${forge_version}"
+
+    // MTR Forge - 自动检测 libs 目录中的 jar，存在则启用编译依赖
+    // 下载地址: https://www.curseforge.com/minecraft/mc-mods/minecraft-transit-railway
+    // 将 mtr-forge-x.x.x+mc1.20.1.jar 放入 libs/ 目录后自动启用
+    // 使用 files() 直接声明（而不是 flatDir 坐标 + fg.deobf(...)），避免：
+    //   - 注册额外仓库导致 ForgeGradle addMappedFilter mutation 冲突
+    //   - compileOnly 本来就是编译时引用，且我们的代码走反射集成，
+    //     真正运行时不会缺类，即使没有这个依赖也能编译运行
+    def mtrJarFiles = fileTree('libs').matching { include 'mtr-forge*.jar' }
+    if (!mtrJarFiles.isEmpty()) {
+        // 用 files() 直接加入编译类路径，不经过 repository/artifact 解析体系
+        compileOnly files(mtrJarFiles.files.collect { it.absolutePath })
+        println "MTR Forge jar detected, enabling compileOnly via files() (${mtrJarFiles.files.size()} jar(s))"
+    } else {
+        println 'MTR Forge jar not found in libs/, using reflection-based integration (no compile dependency)'
+    }
+
+    // Embeddium (Sodium for Forge)
+    // compileOnly fg.deobf('net.caffeinemc:embeddium:0.3.14+mc1.20.1') {
+    //     transitive false
+    // }
+
+    // Lithium for Forge
+    // compileOnly fg.deobf('com.anthour:lithium-forge:0.12.1+mc1.20.1') {
+    //     transitive false
+    // }
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.mockito:mockito-core:5.8.0'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+}
+
+jar {
+    manifest {
+        attributes([
+            'Specification-Title'     : 'mtr_optimized',
+            'Specification-Vendor'     : 'Accac, Bugjump Studios • MTRO Contributors',
+            'Specification-Version'   : '1',
+            'Implementation-Title'    : project.name,
+            'Implementation-Version'  : archiveVersion,
+            'Implementation-Vendor'   : 'Accac, Bugjump Studios • MTRO Contributors',
+            'Implementation-Timestamp': new Date().format("yyyy-MM-dd'T'HH:mm:ssZ")
+        ])
+    }
+}
+
+publishing {
+    publications {
+        register('mavenJava', MavenPublication) {
+            artifact jar
+        }
+    }
+    repositories {
+        maven {
+            url = "file://${project.projectDir}/mcmodsrepo"
+        }
+    }
+}
+
+// ========== ProGuard 混淆打包 ==========
+
+// ProGuard 输出目录
+def proguardDir = file('build/proguard')
+
+task proguardJar(type: proguard.gradle.ProGuardTask, dependsOn: 'jar') {
+    group = 'build'
+    description = 'Obfuscates and shrinks the mod JAR using ProGuard'
+
+    // 输入：原始 jar
+    injars jar.archiveFile.get().asFile.absolutePath
+    // 输出：混淆后的 jar
+    outjars file("${proguardDir}/mtr-optimized-${project.version}-obf.jar").absolutePath
+
+    // 所有 library jars 在 doFirst 中懒加载，避免：
+    // 1) 配置阶段触发 minecraft 配置解析
+    // 2) Gradle input tracking 无法解析 <java.home> 占位符
+    doFirst {
+        def javaHome = System.getProperty('java.home')
+        // JDK 17+ 运行时
+        libraryjars "${javaHome}/jmods/java.base.jmod"
+        libraryjars "${javaHome}/jmods/java.desktop.jmod"
+        libraryjars "${javaHome}/jmods/java.logging.jmod"
+        // Forge / Minecraft 编译类路径
+        configurations.compileClasspath.files.each { dep ->
+            libraryjars dep.absolutePath
+        }
+    }
+
+    // ========== Keep 规则（仅保留 Forge 反射入口，其余全部混淆） ==========
+
+    // 1. @Mod 注解的主类——Forge 按类名反射加载，必须保留类名 + public 构造器
+    keep allowobfuscation: false, '''
+        @net.minecraftforge.fml.common.Mod class * {
+            public <init>();
+        }
+    '''
+
+    // 2. @Mod.EventBusSubscriber 注解的类——Forge ASM 扫描器需要找到这些类
+    //    类名保留，但方法体可以混淆（@SubscribeEvent 方法由 Forge 按注解查找，不依赖方法名）
+    keep allowobfuscation: false, '''
+        @net.minecraftforge.fml.common.Mod.EventBusSubscriber class *
+    '''
+
+    // 3. 所有 @SubscribeEvent 方法——保留方法签名（参数类型 = 事件类型），
+    //    但允许混淆方法名（Forge 按注解查找，不依赖方法名）
+    keep allowobfuscation: true, '''
+        class * {
+            @net.minecraftforge.eventbus.api.SubscribeEvent <methods>;
+        }
+    '''
+
+    // 4. Forge Config 配置类——Forge 通过反射读写字段名，必须全部保留
+    keep allowobfuscation: false, 'class net.mtr.optimized.config.** { *; }'
+
+    // 5. 客户端配置界面（继承 Screen，Forge GUI 系统需要保留）
+    keep allowobfuscation: false, 'class net.mtr.optimized.client.** { *; }'
+
+    // 6. mods.toml 引用的入口类
+    keep allowobfuscation: false, 'class net.mtr.optimized.MtrOptimized { *; }'
+
+    // 7. native 方法
+    keep allowobfuscation: false, 'class * { native <methods>; }'
+
+    // 8. 枚举（反序列化依赖名称）
+    keep allowobfuscation: false, 'class * extends java.lang.Enum { *; }'
+
+    // ========== 优化选项 ==========
+
+    // 不预验证（Forge 自己做）
+    dontpreverify
+    // 不优化（避免破坏 Forge ASM 字节码操作）
+    dontoptimize
+    // 允许修改访问修饰符（让混淆更彻底）
+    allowaccessmodification
+    // 将所有混淆后的类重打包到单一包
+    repackageclasses 'net.mtr.optimized.o'
+
+    // 不保留 SourceFile / LineNumberTable / LocalVariableTable
+    // → ProGuard 默认剥离这些属性，反编译后无线索
+    // 仅保留注解 + 泛型签名 + 内部类关系（Forge 反射需要）
+    keepattributes 'Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations, RuntimeInvisibleAnnotations, RuntimeVisibleParameterAnnotations, AnnotationDefault'
+
+    // 打印未使用的类（调试用）
+    printusage "${proguardDir}/usage.txt"
+    // 打印映射（crash report 解读用，务必保存）
+    printmapping "${proguardDir}/mapping.txt"
+    // 打印保留的类（验证 keep 规则是否正确）
+    printseeds "${proguardDir}/seeds.txt"
+
+    // 忽略警告（Forge 字节码有些 ProGuard 无法解析）
+    dontwarn
+}
+
+// 让 build 任务完成后自动执行 proguard
+build.finalizedBy proguardJar
